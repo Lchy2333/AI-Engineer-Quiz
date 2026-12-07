@@ -35,6 +35,8 @@ def search(
     q: str = "",
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
+    include_tags: Optional[list[str]] = None,
+    exclude_tags: Optional[list[str]] = None,
     collection_id: Optional[int] = None,
     status: str = "active",
     sort: str = "newest",
@@ -43,32 +45,47 @@ def search(
     offset: int = 0,
 ) -> dict:
     conn = get_conn()
-
-    # Semantic mode ranks the candidate pool by embedding similarity.
-    if mode == "semantic" and q.strip():
-        return _semantic_search(q, media_type, status, limit, offset)
-
     where = ["a.status = ?"]
     params: list = [status]
     join = ""
 
-    if q.strip():
-        join += " JOIN asset_fts f ON f.rowid = a.id"
-        where.append("asset_fts MATCH ?")
-        params.append(_fts_query(q))
+    semantic = mode == "semantic" and bool(q.strip())
+    keyword = ""
+    if not semantic and q.strip():
+        keyword = _fts_query(q)
+        if keyword:
+            join = " JOIN asset_fts f ON f.rowid = a.id"
+            where.append("asset_fts MATCH ?")
+            params.append(keyword)
+        else:
+            where.append("0")
     if media_type:
         where.append("a.media_type = ?")
         params.append(media_type)
-    if tag:
-        join += (" JOIN asset_tags at ON at.asset_id = a.id"
-                 " JOIN tags t ON t.id = at.tag_id AND t.name = ?")
-        params.append(tag.lower())
-    if collection_id:
-        join += " JOIN collection_assets ca ON ca.asset_id = a.id AND ca.collection_id = ?"
+    if collection_id is not None:
+        where.append("EXISTS (SELECT 1 FROM collection_assets ca"
+                     " WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
         params.append(collection_id)
 
+    included = list(include_tags or [])
+    if tag:
+        included.append(tag)
+    for raw_names, require_all in ((included, True), (exclude_tags or [], False)):
+        names = sorted({name.strip().lower() for name in raw_names if name.strip()})
+        if not names:
+            continue
+        placeholders = ", ".join("?" for _ in names)
+        tagged = ("FROM asset_tags at JOIN tags t ON t.id = at.tag_id"
+                  f" WHERE at.asset_id = a.id AND t.name IN ({placeholders})")
+        comparison = "=" if require_all else "<>"
+        where.append(f"(SELECT COUNT(*) {tagged}) {comparison} ?")
+        params.extend([*names, len(names)])
+
     where_sql = " AND ".join(where)
-    order = "bm25(asset_fts)" if q.strip() else SORTS.get(sort, SORTS["newest"])
+    if semantic:
+        return _semantic_search(q, where_sql, params, status, limit, offset)
+
+    order = "bm25(asset_fts)" if keyword else SORTS.get(sort, SORTS["newest"])
 
     total = conn.execute(
         f"SELECT COUNT(*) AS c FROM assets a{join} WHERE {where_sql}", params
@@ -88,16 +105,11 @@ def search(
     }
 
 
-def _semantic_search(q, media_type, status, limit, offset) -> dict:
+def _semantic_search(q, where_sql, params, status, limit, offset) -> dict:
     conn = get_conn()
     qvec = ai.embed(q)
-    where = ["status = ?", "embedding IS NOT NULL"]
-    params: list = [status]
-    if media_type:
-        where.append("media_type = ?")
-        params.append(media_type)
     rows = conn.execute(
-        f"SELECT * FROM assets WHERE {' AND '.join(where)}", params
+        f"SELECT a.* FROM assets a WHERE {where_sql} AND a.embedding IS NOT NULL", params
     ).fetchall()
     scored = []
     for r in rows:
