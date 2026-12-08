@@ -183,8 +183,8 @@ def list_assets(
     collection_id: Optional[int] = None,
     sort: str = "newest",
     mode: str = "keyword",
-    limit: int = Query(60, le=200),
-    offset: int = 0,
+    limit: int = Query(60, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     user: dict = Depends(require_user),
 ):
     return search.search(q=q, media_type=media_type, tag=tag, include_tags=include_tags,
