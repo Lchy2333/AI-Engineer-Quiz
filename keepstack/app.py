@@ -6,6 +6,7 @@ single-page web client is served from the ``web/`` directory at the root.
 """
 from __future__ import annotations
 
+import csv
 import io
 import ipaddress
 import json
@@ -173,8 +174,7 @@ async def upload_assets(
     return {"created": results}
 
 
-@app.get("/api/assets")
-def list_assets(
+def _asset_filters(
     q: str = "",
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
@@ -182,14 +182,37 @@ def list_assets(
     exclude_tags: Optional[list[str]] = Query(default=None),
     collection_id: Optional[int] = None,
     sort: str = "newest",
+) -> dict:
+    return {"q": q, "media_type": media_type, "tag": tag, "include_tags": include_tags,
+            "exclude_tags": exclude_tags, "collection_id": collection_id, "sort": sort}
+
+
+@app.get("/api/assets")
+def list_assets(
+    filters: dict = Depends(_asset_filters),
     mode: str = "keyword",
     limit: int = Query(60, ge=1, le=200),
     offset: int = Query(0, ge=0, le=2**63 - 1),
     user: dict = Depends(require_user),
 ):
-    return search.search(q=q, media_type=media_type, tag=tag, include_tags=include_tags,
-                         exclude_tags=exclude_tags, collection_id=collection_id,
-                         sort=sort, mode=mode, limit=limit, offset=offset)
+    return search.search(**filters, mode=mode, limit=limit, offset=offset)
+
+
+@app.get("/api/assets/export.csv")
+def export_assets(filters: dict = Depends(_asset_filters), user: dict = Depends(require_user)):
+    with io.StringIO(newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=(
+            "uuid", "title", "description", "filename", "media_type", "tags", "created_at",
+        ))
+        writer.writeheader()
+        for asset in search.export_rows(**filters):
+            asset["tags"] = json.dumps(asset["tags"], ensure_ascii=False)
+            writer.writerow(asset)
+        content = output.getvalue().encode("utf-8-sig")
+    return Response(content, media_type="text/csv", headers={
+        "Content-Disposition": 'attachment; filename="assets.csv"',
+        "Cache-Control": "no-store",
+    })
 
 
 def _get_asset_or_404(uuid: str) -> dict:
@@ -310,6 +333,7 @@ def add_tag(uuid: str, request: Request, body: dict = Body(...),
 
 
 @app.delete("/api/assets/{uuid}/tags/{name}")
+@app.delete("/api/assets/{uuid}/tags")
 def remove_tag(uuid: str, name: str, user: dict = Depends(require_role("contributor"))):
     a = _get_asset_or_404(uuid)
     with transaction() as conn:

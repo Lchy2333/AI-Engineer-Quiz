@@ -1,13 +1,16 @@
 """Combined filters over an isolated SQLite catalog."""
 
 import asyncio
+import csv
+import io
+import json
 import sqlite3
 from contextlib import closing
 
 import httpx
 import pytest
 
-from keepstack import ingest, search
+from keepstack import app as api, audit, auth, db, ingest, search
 from keepstack.db import SCHEMA
 
 
@@ -136,20 +139,28 @@ def test_semantic_mode_respects_structured_filters(catalog, monkeypatch):
 
 
 @pytest.fixture
-def list_assets(catalog, monkeypatch):
-    from keepstack.app import app, require_user
+def asset_request(catalog, monkeypatch):
+    for module in (api, audit, auth, db):
+        monkeypatch.setattr(module, "get_conn", lambda: catalog)
+    user_id = catalog.execute(
+        "INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+        ("test-editor", "unused", "contributor"),
+    ).lastrowid
+    token = auth.make_token(user_id, "contributor")
 
-    monkeypatch.setitem(app.dependency_overrides, require_user, lambda: {"role": "viewer"})
+    async def send(params, path, method, payload, headers):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test") as client:
+            return await client.request(method, path, params=params, json=payload, headers=headers)
 
-    async def request(params):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            return await client.get("/api/assets", params=params)
+    def request(params=None, path="/api/assets", *, method="GET", payload=None, authenticated=True):
+        headers = {"Authorization": f"Bearer {token}"} if authenticated else {}
+        return asyncio.run(send(params, path, method, payload, headers))
 
-    return lambda params: asyncio.run(request(params))
+    return request
 
 
-def test_asset_list_accepts_repeated_tag_parameters(list_assets):
-    response = list_assets([
+def test_asset_list_accepts_repeated_tag_parameters(asset_request):
+    response = asset_request([
         ("q", "harbor"), ("collection_id", "1"), ("media_type", "document"),
         ("include_tags", "approved"), ("include_tags", "campaign"),
         ("exclude_tags", "internal"), ("exclude_tags", "private"),
@@ -179,23 +190,129 @@ def test_created_at_order_is_respected_with_and_without_keyword(catalog, keyword
     ("oldest", ["public", "draft", "partial", "internal", "private", "both", "photo"]),
     ("newest", ["photo", "both", "private", "internal", "partial", "draft", "public"]),
 ])
-def test_pages_are_stable_when_creation_times_match(catalog, list_assets, sort, expected):
+def test_pages_are_stable_when_creation_times_match(catalog, asset_request, sort, expected):
     catalog.execute("UPDATE assets SET created_at = '2026-01-01T00:00:00+00:00'")
     params = {"q": "harbor", "collection_id": 1, "sort": sort, "limit": 3}
-    pages = [list_assets({**params, "offset": offset}).raise_for_status().json()
+    pages = [asset_request({**params, "offset": offset}).raise_for_status().json()
              for offset in (0, 3, 6, 9)]
 
     assert [page["total"] for page in pages] == [7, 7, 7, 7]
     assert [len(page["items"]) for page in pages] == [3, 3, 1, 0]
     assert [item["uuid"] for page in pages for item in page["items"]] == expected
-    assert list_assets({**params, "offset": 3}).json()["items"] == pages[1]["items"]
+    assert asset_request({**params, "offset": 3}).json()["items"] == pages[1]["items"]
 
 
 @pytest.mark.parametrize(("name", "value"), [
     ("limit", -1), ("limit", 0), ("limit", 201), ("limit", "many"),
     ("offset", -1), ("offset", "first"), ("offset", 2**63),
 ])
-def test_asset_list_rejects_invalid_pagination(list_assets, name, value):
-    response = list_assets({name: value})
+def test_asset_list_rejects_invalid_pagination(asset_request, name, value):
+    response = asset_request({name: value})
     assert response.status_code == 422
     assert response.json()["detail"][0]["loc"] == ["query", name]
+
+
+CSV_COLUMNS = ("uuid", "title", "description", "filename", "media_type", "tags", "created_at")
+
+
+@pytest.mark.parametrize(("sort", "expected"), [
+    ("oldest", ["public", "partial", "private"]),
+    ("newest", ["private", "partial", "public"]),
+])
+def test_csv_export_matches_all_pages_in_order(catalog, asset_request, sort, expected):
+    catalog.execute("UPDATE assets SET created_at = '2026-01-01T00:00:00+00:00'")
+    params = {"q": "harbor", "collection_id": 1, "media_type": "document", "sort": sort,
+              "include_tags": ["approved"], "exclude_tags": ["internal", "missing"]}
+    pages = [asset_request({**params, "limit": 1, "offset": offset}).raise_for_status().json()
+             for offset in range(3)]
+    exported = asset_request({**params, "limit": 1, "offset": 1}, "/api/assets/export.csv").raise_for_status()
+    rows = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
+
+    assert [item["uuid"] for page in pages for item in page["items"]] == expected
+    assert [row["uuid"] for row in rows] == expected
+    assert len(rows) == pages[0]["total"]
+    assert exported.headers["content-type"] == "text/csv; charset=utf-8"
+    assert exported.headers["content-disposition"] == 'attachment; filename="assets.csv"'
+
+
+def test_csv_export_preserves_unicode_and_special_characters(catalog, asset_request):
+    title = '港口, "宣传素材"'
+    description = '第一行, 含逗号\n第二行含"引号"'
+    filename = '港口, "横幅".jpg'
+    catalog.execute("UPDATE assets SET title=?, description=?, filename=? WHERE uuid='public'",
+                    (title, description, filename))
+    catalog.execute("INSERT INTO tags (name) VALUES (?)", ('跨行\n标签',))
+    catalog.execute("INSERT INTO asset_tags (asset_id, tag_id) SELECT a.id, t.id FROM assets a, tags t"
+                    " WHERE a.uuid = 'public' AND t.name = ?", ('跨行\n标签',))
+    response = asset_request({"include_tags": 'legal, "final"'}, "/api/assets/export.csv").raise_for_status()
+    reader = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"), newline=""))
+    row, = reader
+    assert tuple(reader.fieldnames) == CSV_COLUMNS
+    assert response.content.startswith(b"\xef\xbb\xbf")
+    assert row["uuid"] == "public"
+    assert (row["title"], row["description"], row["filename"]) == (title, description, filename)
+    assert json.loads(row["tags"]) == ["approved", "campaign", 'legal, "final"', '跨行\n标签']
+
+
+def test_csv_export_includes_assets_without_tags(catalog, asset_request):
+    catalog.execute("DELETE FROM asset_tags WHERE asset_id = (SELECT id FROM assets WHERE uuid = 'river')")
+    response = asset_request({"q": "river"}, "/api/assets/export.csv").raise_for_status()
+    row, = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")))
+    assert row["uuid"] == "river"
+    assert json.loads(row["tags"]) == []
+
+
+def test_csv_export_contains_header_for_empty_result(asset_request):
+    response = asset_request({"q": "unmatchedkeyword"}, "/api/assets/export.csv").raise_for_status()
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert rows == [list(CSV_COLUMNS)]
+
+
+def test_csv_export_requires_authentication(asset_request):
+    response = asset_request(path="/api/assets/export.csv", authenticated=False)
+    assert response.status_code == 401
+    assert "content-disposition" not in response.headers
+
+
+def test_edited_title_and_description_appear_in_search_and_export(asset_request):
+    original = {"q": "harbor public"}
+    assert asset_ids(asset_request(original).raise_for_status().json()) == {"public"}
+    updated = {"title": '港口, "Showcase"', "description": 'NewCaption 第一行\n第二行'}
+    asset_request(path="/api/assets/public", method="PATCH", payload=updated).raise_for_status()
+
+    for keyword in ("showcase", "newcaption"):
+        params = {"q": keyword}
+        result = asset_request(params).raise_for_status().json()
+        row, = csv_rows(asset_request, params)
+        assert asset_ids(result) == {"public"}
+        assert result["items"][0]["title"] == updated["title"]
+        assert {field: row[field] for field in updated} == updated
+    assert asset_request(original).raise_for_status().json()["items"] == []
+    assert csv_rows(asset_request, original) == []
+
+
+def test_added_and_removed_tag_changes_search_and_export(asset_request):
+    tags_path = "/api/assets/public/tags"
+    tag = '复核/review, "ready"'
+    filtered = {"include_tags": tag}
+    keyword = {"q": "复核"}
+    assert asset_request(filtered).raise_for_status().json()["total"] == 0
+
+    asset_request(path=tags_path, method="POST", payload={"name": tag}).raise_for_status()
+    for params in (filtered, keyword):
+        assert asset_ids(asset_request(params).raise_for_status().json()) == {"public"}
+        row, = csv_rows(asset_request, params)
+        assert row["uuid"] == "public"
+        assert tag in json.loads(row["tags"])
+
+    asset_request({"name": tag}, tags_path, method="DELETE").raise_for_status()
+    for params in (filtered, keyword):
+        assert asset_request(params).raise_for_status().json()["total"] == 0
+        assert csv_rows(asset_request, params) == []
+    row, = csv_rows(asset_request, {"q": "harbor public"})
+    assert tag not in json.loads(row["tags"])
+
+
+def csv_rows(asset_request, params):
+    response = asset_request(params, "/api/assets/export.csv").raise_for_status()
+    return list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"), newline="")))

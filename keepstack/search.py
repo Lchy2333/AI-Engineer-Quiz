@@ -11,7 +11,8 @@ drill-down sidebar.
 """
 from __future__ import annotations
 
-from typing import Optional
+from itertools import chain, groupby
+from typing import Iterator, Optional
 
 from . import ai
 from .db import get_conn
@@ -30,7 +31,7 @@ def _fts_query(q: str) -> str:
     return " ".join(f'"{t}"*' for t in terms)
 
 
-def search(
+def _asset_query(
     *,
     q: str = "",
     media_type: Optional[str] = None,
@@ -40,18 +41,12 @@ def search(
     collection_id: Optional[int] = None,
     status: str = "active",
     sort: str = "newest",
-    mode: str = "keyword",
-    limit: int = 60,
-    offset: int = 0,
-) -> dict:
-    conn = get_conn()
+) -> tuple[str, str, list, str]:
     where = ["a.status = ?"]
     params: list = [status]
     join = ""
 
-    semantic = mode == "semantic" and bool(q.strip())
-    keyword = ""
-    if not semantic and q.strip():
+    if q.strip():
         keyword = _fts_query(q)
         if keyword:
             join = " JOIN asset_fts f ON f.rowid = a.id"
@@ -84,12 +79,32 @@ def search(
         else:
             where.append(f"NOT EXISTS (SELECT 1 {tagged})")
 
-    where_sql = " AND ".join(where)
+    return join, " AND ".join(where), params, SORTS.get(sort, SORTS["newest"])
+
+
+def search(
+    *,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    include_tags: Optional[list[str]] = None,
+    exclude_tags: Optional[list[str]] = None,
+    collection_id: Optional[int] = None,
+    status: str = "active",
+    sort: str = "newest",
+    mode: str = "keyword",
+    limit: int = 60,
+    offset: int = 0,
+) -> dict:
+    semantic = mode == "semantic" and bool(q.strip())
+    join, where_sql, params, order = _asset_query(
+        q="" if semantic else q, media_type=media_type, tag=tag, include_tags=include_tags,
+        exclude_tags=exclude_tags, collection_id=collection_id, status=status, sort=sort,
+    )
     if semantic:
         return _semantic_search(q, where_sql, params, status, limit, offset)
 
-    order = SORTS.get(sort, SORTS["newest"])
-
+    conn = get_conn()
     total = conn.execute(
         f"SELECT COUNT(*) AS c FROM assets a{join} WHERE {where_sql}", params
     ).fetchone()["c"]
@@ -106,6 +121,24 @@ def search(
         "facets": _facets(status),
         "mode": mode,
     }
+
+
+def export_rows(**filters) -> Iterator[dict]:
+    join, where_sql, params, order = _asset_query(**filters)
+    rows = get_conn().execute(
+        f"""SELECT a.id, a.uuid, a.title, a.description, a.filename, a.media_type, a.created_at, t.name AS tag
+            FROM assets a{join}
+            LEFT JOIN asset_tags at ON at.asset_id = a.id
+            LEFT JOIN tags t ON t.id = at.tag_id
+            WHERE {where_sql} ORDER BY {order}, t.name""",
+        params,
+    )
+    for _, group in groupby(rows, key=lambda row: row["id"]):
+        first = next(group)
+        asset = dict(first)
+        del asset["id"], asset["tag"]
+        asset["tags"] = [row["tag"] for row in chain((first,), group) if row["tag"] is not None]
+        yield asset
 
 
 def _semantic_search(q, where_sql, params, status, limit, offset) -> dict:

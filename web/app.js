@@ -69,6 +69,7 @@ const pageStatus = $("#page-status");
 const previousPage = $("#previous-page");
 const nextPage = $("#next-page");
 const libraryRetry = $("#library-retry");
+const exportCsv = $("#export-csv");
 const collectionFilter = $("#filter-collection");
 const mediaFilter = $("#filter-media");
 const tagFilters = [
@@ -111,6 +112,7 @@ previousPage.addEventListener("click", () => { state.page--; loadLibrary(); });
 nextPage.addEventListener("click", () => { state.page++; loadLibrary(); });
 pageSizeSelect.addEventListener("change", loadLibraryFromStart);
 libraryRetry.addEventListener("click", loadLibrary);
+exportCsv.addEventListener("click", downloadCsv);
 
 async function loadFilterOptions() {
   try {
@@ -192,17 +194,43 @@ function showLibraryLoading() {
   $("#empty").classList.remove("hidden");
 }
 
+function assetQueryParams() {
+  const p = new URLSearchParams({ q: state.q, sort: state.sort });
+  if (state.media) p.set("media_type", state.media);
+  if (state.collection) p.set("collection_id", state.collection);
+  for (const tag of state.includeTags) p.append("include_tags", tag);
+  for (const tag of state.excludeTags) p.append("exclude_tags", tag);
+  return p;
+}
+
+async function downloadCsv() {
+  exportCsv.disabled = true;
+  try {
+    const response = await api("/api/assets/export.csv?" + assetQueryParams());
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "assets.csv";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    toast("Could not download CSV. Try again.", "err");
+  } finally {
+    exportCsv.disabled = false;
+  }
+}
+
 async function loadLibrary() {
   clearTimeout(searchTimer);
   const request = ++libraryRequest;
   renderActiveFilters();
   showLibraryLoading();
   const pageSize = Number(pageSizeSelect.value);
-  const p = new URLSearchParams({ q: state.q, sort: state.sort, limit: pageSize, offset: (state.page - 1) * pageSize });
-  if (state.media) p.set("media_type", state.media);
-  if (state.collection) p.set("collection_id", state.collection);
-  for (const tag of state.includeTags) p.append("include_tags", tag);
-  for (const tag of state.excludeTags) p.append("exclude_tags", tag);
+  const p = assetQueryParams();
+  p.set("limit", pageSize);
+  p.set("offset", (state.page - 1) * pageSize);
   try {
     const data = await api("/api/assets?" + p.toString());
     if (request !== libraryRequest) return;
@@ -319,7 +347,8 @@ async function openAsset(uuid) {
       }
     });
     $$("#tag-row .rm").forEach(rm => rm.addEventListener("click", async () => {
-      await api("/api/assets/"+uuid+"/tags/"+encodeURIComponent(rm.dataset.tag), { method: "DELETE" });
+      const params = new URLSearchParams({ name: rm.dataset.tag });
+      await api(`/api/assets/${uuid}/tags?${params}`, { method: "DELETE" });
       openAsset(uuid); loadLibrary();
     }));
     $("#d-share")?.addEventListener("click", async () => {
