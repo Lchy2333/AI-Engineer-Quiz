@@ -95,6 +95,11 @@ $("#clear-filters").addEventListener("click", () => {
   state.excludeTags.clear();
   loadLibrary();
 });
+document.addEventListener("click", ({ target }) => {
+  for (const { picker } of tagFilters) {
+    if (picker.open && !picker.contains(target)) picker.open = false;
+  }
+});
 
 async function loadFilterOptions() {
   try {
