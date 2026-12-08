@@ -68,7 +68,7 @@ const collectionFilter = $("#filter-collection");
 const mediaFilter = $("#filter-media");
 const tagFilters = [
   { picker: $("#filter-include"), selected: state.includeTags, hint: "Must have all selected tags." },
-  { picker: $("#filter-exclude"), selected: state.excludeTags, hint: "Exclude assets that have all selected tags." },
+  { picker: $("#filter-exclude"), selected: state.excludeTags, hint: "Exclude assets that have any selected tag." },
 ];
 
 $("#search").addEventListener("input", (e) => {
