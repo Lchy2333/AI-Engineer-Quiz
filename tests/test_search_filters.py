@@ -68,8 +68,8 @@ def asset_ids(result):
 
 def test_combines_keyword_collection_type_and_tags(catalog):
     result = search.search(**COMBINED_FILTERS)
-    assert result["total"] == 3
-    assert asset_ids(result) == {"public", "internal", "private"}
+    assert result["total"] == 1
+    assert asset_ids(result) == {"public"}
 
 
 def test_included_tags_match_full_names_and_require_all(catalog):
@@ -84,16 +84,16 @@ def test_included_tags_match_full_names_and_require_all(catalog):
     }
 
 
-def test_exclude_removes_only_assets_that_have_all_selected_tags(catalog):
+def test_any_excluded_tag_removes_asset(catalog):
     filters = dict(q="harbor", collection_id=1, media_type="document")
     assert asset_ids(search.search(**filters, exclude_tags=["internal", "private"])) == {
-        "public", "draft", "partial", "internal", "private",
+        "public", "draft", "partial",
     }
     assert asset_ids(search.search(**filters, exclude_tags=["internal"])) == {
         "public", "draft", "partial", "private",
     }
     assert asset_ids(search.search(**filters, exclude_tags=["internal", "missing"])) == {
-        "public", "draft", "partial", "internal", "private", "both",
+        "public", "draft", "partial", "private",
     }
 
 
@@ -103,7 +103,7 @@ def test_duplicate_tags_and_case_do_not_change_results(catalog):
         "include_tags": [" APPROVED ", "approved", "CAMPAIGN", ""],
         "exclude_tags": ["INTERNAL", "internal", "private"],
     })
-    assert asset_ids(result) == {"public", "internal", "private"}
+    assert asset_ids(result) == {"public"}
 
 
 def test_tag_in_both_lists_yields_no_matches(catalog):
@@ -112,14 +112,15 @@ def test_tag_in_both_lists_yields_no_matches(catalog):
     assert result["items"] == []
 
 
-def test_overlapping_tag_alone_does_not_match_a_multi_tag_exclusion(catalog):
+def test_overlap_with_one_of_multiple_excluded_tags_yields_no_matches(catalog):
     result = search.search(**{**COMBINED_FILTERS, "exclude_tags": ["campaign", "internal"]})
-    assert asset_ids(result) == {"public", "private"}
+    assert result["total"] == 0
+    assert result["items"] == []
 
 
 @pytest.mark.parametrize(("keyword", "expected"), [
-    (" \t ", {"public", "internal", "private", "river"}),
-    ('"Harbor!"', {"public", "internal", "private"}),
+    (" \t ", {"public", "river"}),
+    ('"Harbor!"', {"public"}),
     ('"!?"', set()),
 ])
 def test_keyword_blank_and_special_characters(catalog, keyword, expected):
@@ -131,7 +132,7 @@ def test_semantic_mode_respects_structured_filters(catalog, monkeypatch):
     catalog.execute("UPDATE assets SET embedding = ?", (search.ai.pack_embedding([1.0]),))
     result = search.search(**COMBINED_FILTERS, mode="semantic")
     assert result["mode"] == "semantic"
-    assert asset_ids(result) == {"public", "internal", "private", "river"}
+    assert asset_ids(result) == {"public", "river"}
 
 
 def test_asset_list_accepts_repeated_tag_parameters(catalog, monkeypatch):
@@ -150,5 +151,5 @@ def test_asset_list_accepts_repeated_tag_parameters(catalog, monkeypatch):
 
     response = asyncio.run(request())
     assert response.status_code == 200
-    assert response.json()["total"] == 3
-    assert asset_ids(response.json()) == {"public", "internal", "private"}
+    assert response.json()["total"] == 1
+    assert asset_ids(response.json()) == {"public"}

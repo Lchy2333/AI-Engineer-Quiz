@@ -77,9 +77,12 @@ def search(
         placeholders = ", ".join("?" for _ in names)
         tagged = ("FROM asset_tags at JOIN tags t ON t.id = at.tag_id"
                   f" WHERE at.asset_id = a.id AND t.name IN ({placeholders})")
-        comparison = "=" if require_all else "<>"
-        where.append(f"(SELECT COUNT(*) {tagged}) {comparison} ?")
-        params.extend([*names, len(names)])
+        params.extend(names)
+        if require_all:
+            where.append(f"(SELECT COUNT(*) {tagged}) = ?")
+            params.append(len(names))
+        else:
+            where.append(f"NOT EXISTS (SELECT 1 {tagged})")
 
     where_sql = " AND ".join(where)
     if semantic:
