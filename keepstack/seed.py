@@ -1,7 +1,7 @@
 """Generate a synthetic demo catalog so a fresh install has content.
 
-All sample media is generated on the fly (gradients, shapes, labelled
-cards) so there is no bundled binary and nothing proprietary. Run with::
+All sample media is generated on the fly. An empty catalog receives the
+original demo set before review images top it up to 121 active assets. Run with::
 
     python -m keepstack seed
 """
@@ -15,7 +15,8 @@ from PIL import Image, ImageDraw, ImageFont
 from . import ingest
 from .auth import hash_password
 from .audit import now_iso
-from .db import get_conn, init_db, transaction
+from .db import get_conn, init_db
+from .seed_review import fill_review_assets
 
 random.seed(7)  # deterministic demo set
 
@@ -63,8 +64,7 @@ def _make_image(idx: int, label: str) -> bytes:
     return buf.getvalue()
 
 
-def run_seed() -> None:
-    init_db()
+def _seed_demo_catalog() -> None:
     conn = get_conn()
     # ensure admin exists (startup hook normally does this, but seed runs standalone)
     if not conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]:
@@ -73,7 +73,8 @@ def run_seed() -> None:
             "VALUES ('admin','admin@example.org','Administrator',?, 'admin', 1, ?)",
             (hash_password("admin"), now_iso()))
         conn.commit()
-    admin = dict(conn.execute("SELECT * FROM users WHERE username='admin'").fetchone())
+    admin_row = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
+    admin = dict(admin_row) if admin_row else None
 
     # demo collaborators
     for uname, role in [("curator", "editor"), ("contributor", "contributor"), ("viewer", "viewer")]:
@@ -108,7 +109,7 @@ def run_seed() -> None:
                        ("Heritage & Culture", "Buildings, libraries, and cultural assets")]:
         cur = conn.execute(
             "INSERT INTO collections (uuid, name, description, kind, created_by, created_at) VALUES (?,?,?, 'folder', ?, ?)",
-            (str(uuidlib.uuid4()), name, desc, admin["id"], now_iso()))
+            (str(uuidlib.uuid4()), name, desc, admin["id"] if admin else None, now_iso()))
         cols[name] = cur.lastrowid
     conn.commit()
     # distribute assets across collections by tag affinity
@@ -131,6 +132,16 @@ def run_seed() -> None:
 
     print(f"Seeded {len(created)} assets, {len(cols)} collections, and demo users.")
     print("Sign in as admin/admin (also: curator, contributor, viewer / demo1234).")
+
+
+def run_seed() -> None:
+    init_db()
+    conn = get_conn()
+    if not conn.execute("SELECT 1 FROM assets LIMIT 1").fetchone() and not conn.execute(
+        "SELECT 1 FROM collections LIMIT 1"
+    ).fetchone():
+        _seed_demo_catalog()
+    fill_review_assets()
 
 
 if __name__ == "__main__":
