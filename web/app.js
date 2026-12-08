@@ -2,7 +2,7 @@
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const state = { token: localStorage.getItem("keepstack_token"), user: null,
-  q: "", media: "", sort: "newest", collection: "", includeTags: new Set(), excludeTags: new Set() };
+  q: "", media: "", sort: "newest", collection: "", includeTags: new Set(), excludeTags: new Set(), page: 1 };
 
 // ---------- API helper ----------
 async function api(path, opts = {}) {
@@ -64,6 +64,11 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
 // ---------- library / search ----------
 let searchTimer;
 let libraryRequest = 0;
+const pageSizeSelect = $("#page-size");
+const pageStatus = $("#page-status");
+const previousPage = $("#previous-page");
+const nextPage = $("#next-page");
+const libraryRetry = $("#library-retry");
 const collectionFilter = $("#filter-collection");
 const mediaFilter = $("#filter-media");
 const tagFilters = [
@@ -73,33 +78,39 @@ const tagFilters = [
 
 $("#search").addEventListener("input", (e) => {
   state.q = e.target.value;
+  state.page = 1;
   libraryRequest++;
   clearTimeout(searchTimer);
   renderActiveFilters();
+  showLibraryLoading();
   searchTimer = setTimeout(loadLibrary, 250);
 });
-$("#sort").addEventListener("change", (e) => { state.sort = e.target.value; loadLibrary(); });
-collectionFilter.addEventListener("change", () => { state.collection = collectionFilter.value; loadLibrary(); });
-mediaFilter.addEventListener("change", () => { state.media = mediaFilter.value; loadLibrary(); });
+$("#sort").addEventListener("change", (e) => { state.sort = e.target.value; loadLibraryFromStart(); });
+collectionFilter.addEventListener("change", () => { state.collection = collectionFilter.value; loadLibraryFromStart(); });
+mediaFilter.addEventListener("change", () => { state.media = mediaFilter.value; loadLibraryFromStart(); });
 for (const { picker, selected } of tagFilters) {
   picker.addEventListener("change", ({ target }) => {
     if (target.checked) selected.add(target.value);
     else selected.delete(target.value);
-    loadLibrary();
+    loadLibraryFromStart();
   });
 }
-$("#clear-filters").addEventListener("click", () => {
-  state.q = $("#search").value = "";
-  state.media = state.collection = "";
-  state.includeTags.clear();
-  state.excludeTags.clear();
-  loadLibrary();
-});
 document.addEventListener("click", ({ target }) => {
   for (const { picker } of tagFilters) {
     if (picker.open && !picker.contains(target)) picker.open = false;
   }
 });
+$("#clear-filters").addEventListener("click", () => {
+  state.q = $("#search").value = "";
+  state.media = state.collection = "";
+  state.includeTags.clear();
+  state.excludeTags.clear();
+  loadLibraryFromStart();
+});
+previousPage.addEventListener("click", () => { state.page--; loadLibrary(); });
+nextPage.addEventListener("click", () => { state.page++; loadLibrary(); });
+pageSizeSelect.addEventListener("change", loadLibraryFromStart);
+libraryRetry.addEventListener("click", loadLibrary);
 
 async function loadFilterOptions() {
   try {
@@ -151,7 +162,7 @@ function renderActiveFilters() {
     button.className = "chip";
     button.textContent = label;
     button.setAttribute("aria-label", `Remove ${label}`);
-    button.addEventListener("click", () => { remove(); loadLibrary(); });
+    button.addEventListener("click", () => { remove(); loadLibraryFromStart(); });
     chips.append(button);
   }
 
@@ -166,11 +177,28 @@ function renderActiveFilters() {
   $("#active-filters").classList.toggle("hidden", !chips.childElementCount);
 }
 
+function loadLibraryFromStart() {
+  state.page = 1;
+  loadLibrary();
+}
+
+function showLibraryLoading() {
+  previousPage.disabled = nextPage.disabled = true;
+  pageStatus.textContent = "";
+  libraryRetry.classList.add("hidden");
+  $("#result-title").textContent = "Library";
+  $("#grid").replaceChildren();
+  $("#empty").textContent = "Loading assets…";
+  $("#empty").classList.remove("hidden");
+}
+
 async function loadLibrary() {
   clearTimeout(searchTimer);
   const request = ++libraryRequest;
   renderActiveFilters();
-  const p = new URLSearchParams({ q: state.q, sort: state.sort, limit: "120" });
+  showLibraryLoading();
+  const pageSize = Number(pageSizeSelect.value);
+  const p = new URLSearchParams({ q: state.q, sort: state.sort, limit: pageSize, offset: (state.page - 1) * pageSize });
   if (state.media) p.set("media_type", state.media);
   if (state.collection) p.set("collection_id", state.collection);
   for (const tag of state.includeTags) p.append("include_tags", tag);
@@ -178,16 +206,22 @@ async function loadLibrary() {
   try {
     const data = await api("/api/assets?" + p.toString());
     if (request !== libraryRequest) return;
+    const pageCount = Math.max(1, Math.ceil(data.total / pageSize));
+    if (state.page > pageCount) {
+      state.page = pageCount;
+      return loadLibrary();
+    }
     mediaFilter.replaceChildren(new Option("All media types", ""),
       ...data.facets.media_types.map(({ value }) => new Option(value, value)));
     mediaFilter.value = state.media;
     renderGrid(data.items, data.total);
+    pageStatus.textContent = data.total ? `Page ${state.page} of ${pageCount}` : "No pages";
+    previousPage.disabled = state.page <= 1;
+    nextPage.disabled = state.page >= pageCount;
   } catch {
     if (request !== libraryRequest || !state.token) return;
-    $("#grid").replaceChildren();
-    $("#result-title").textContent = "Library";
     $("#empty").textContent = "Could not load assets. Try again.";
-    $("#empty").classList.remove("hidden");
+    libraryRetry.classList.remove("hidden");
   }
 }
 
@@ -342,7 +376,7 @@ async function loadCollections() {
     $$(".nav-item").forEach(b => b.classList.remove("active"));
     $('.nav-item[data-view="library"]').classList.add("active");
     $$(".view").forEach(v => v.classList.add("hidden")); $("#view-library").classList.remove("hidden");
-    loadFilterOptions(); loadLibrary();
+    loadFilterOptions(); loadLibraryFromStart();
   }));
 }
 $("#btn-new-collection").addEventListener("click", async () => {

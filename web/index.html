@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Keepstack - Digital Asset Management</title>
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles.css?v=fixed-pagination">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%234d68d6'/><text x='16' y='23' font-size='20' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700'>K</text></svg>">
 </head>
 <body>
@@ -88,7 +88,20 @@
             <button id="clear-filters" class="btn btn-ghost" type="button">Clear filters</button>
           </div>
           <div id="grid" class="grid"></div>
-          <div id="empty" class="empty hidden" role="status">No assets yet. Click Upload to get started.</div>
+          <div id="empty" class="empty hidden" role="status"></div>
+          <button id="library-retry" class="btn hidden" type="button">Retry</button>
+          <nav class="pagination" aria-label="Asset pages">
+            <label>Per page
+              <select id="page-size">
+                <option value="24">24</option>
+                <option value="48">48</option>
+                <option value="120">120</option>
+              </select>
+            </label>
+            <button id="previous-page" class="btn" type="button" disabled>Previous</button>
+            <span id="page-status" role="status"></span>
+            <button id="next-page" class="btn" type="button" disabled>Next</button>
+          </nav>
         </div>
 
         <div id="view-collections" class="view hidden">

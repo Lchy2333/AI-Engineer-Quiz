@@ -135,21 +135,67 @@ def test_semantic_mode_respects_structured_filters(catalog, monkeypatch):
     assert asset_ids(result) == {"public", "river"}
 
 
-def test_asset_list_accepts_repeated_tag_parameters(catalog, monkeypatch):
+@pytest.fixture
+def list_assets(catalog, monkeypatch):
     from keepstack.app import app, require_user
 
     monkeypatch.setitem(app.dependency_overrides, require_user, lambda: {"role": "viewer"})
 
-    async def request():
+    async def request(params):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            return await client.get("/api/assets", params=[
-                ("q", "harbor"), ("collection_id", "1"), ("media_type", "document"),
-                ("include_tags", "approved"), ("include_tags", "campaign"),
-                ("exclude_tags", "internal"), ("exclude_tags", "private"),
-                ("status", "archived"),
-            ])
+            return await client.get("/api/assets", params=params)
 
-    response = asyncio.run(request())
+    return lambda params: asyncio.run(request(params))
+
+
+def test_asset_list_accepts_repeated_tag_parameters(list_assets):
+    response = list_assets([
+        ("q", "harbor"), ("collection_id", "1"), ("media_type", "document"),
+        ("include_tags", "approved"), ("include_tags", "campaign"),
+        ("exclude_tags", "internal"), ("exclude_tags", "private"),
+        ("status", "archived"),
+    ])
     assert response.status_code == 200
     assert response.json()["total"] == 1
     assert asset_ids(response.json()) == {"public"}
+
+
+@pytest.mark.parametrize("keyword", ["", '"Harbor!"'])
+def test_created_at_order_is_respected_with_and_without_keyword(catalog, keyword):
+    catalog.executemany("UPDATE assets SET created_at = ? WHERE uuid = ?", [
+        ("2024-01-01T00:00:00+00:00", "photo"),
+        ("2025-01-01T00:00:00+00:00", "public"),
+        ("2026-01-01T00:00:00+00:00", "internal"),
+    ])
+    filters = dict(q=keyword, collection_id=1, include_tags=["approved", "campaign"], exclude_tags=["private"])
+    for sort, reverse in (("newest", True), ("oldest", False)):
+        items = search.search(**filters, sort=sort)["items"]
+        dates = [item["created_at"] for item in items]
+        assert len(set(dates)) > 1
+        assert dates == sorted(dates, reverse=reverse)
+
+
+@pytest.mark.parametrize(("sort", "expected"), [
+    ("oldest", ["public", "draft", "partial", "internal", "private", "both", "photo"]),
+    ("newest", ["photo", "both", "private", "internal", "partial", "draft", "public"]),
+])
+def test_pages_are_stable_when_creation_times_match(catalog, list_assets, sort, expected):
+    catalog.execute("UPDATE assets SET created_at = '2026-01-01T00:00:00+00:00'")
+    params = {"q": "harbor", "collection_id": 1, "sort": sort, "limit": 3}
+    pages = [list_assets({**params, "offset": offset}).raise_for_status().json()
+             for offset in (0, 3, 6, 9)]
+
+    assert [page["total"] for page in pages] == [7, 7, 7, 7]
+    assert [len(page["items"]) for page in pages] == [3, 3, 1, 0]
+    assert [item["uuid"] for page in pages for item in page["items"]] == expected
+    assert list_assets({**params, "offset": 3}).json()["items"] == pages[1]["items"]
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("limit", -1), ("limit", 0), ("limit", 201), ("limit", "many"),
+    ("offset", -1), ("offset", "first"), ("offset", 2**63),
+])
+def test_asset_list_rejects_invalid_pagination(list_assets, name, value):
+    response = list_assets({name: value})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["query", name]
